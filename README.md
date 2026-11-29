@@ -62,4 +62,38 @@ The benchmark uses local Tesseract.js OCR on four [synthetic receipt images](fix
 
 These are synthetic development cases used to refine cloud checklist handling. They measure field selection with OCR held constant. Separately, a live desktop Chrome smoke test read the synthetic warranty receipt using Gemini Nano. The workspace reported on-device Firebase AI Logic inference and showed source evidence for the product, purchase date, and order number `FW-82419`. The preview contained those three fields. Recipient acceptance still requires a separate trial.
 
+## Run the Android app
+
+The app is in [android/](android/). Open that folder in Android Studio, or build it from the command line with JDK 17 or later and the Android SDK (compile SDK 36). Minimum Android version: 9 (API 28). Gemini Nano needs a [device that supports the ML Kit Prompt API](https://developers.google.com/ml-kit/genai#prompt-device).
+
+```sh
+cd android
+./gradlew testDebugUnitTest   # parity tests with the Chrome workspace
+./gradlew installDebug        # install on a connected phone
+```
+
+For cloud checklist interpretation, register an Android app (`app.needtoknow`) in the same Firebase project and add its values to the ignored `android/local.properties` file. No `google-services.json` file is needed.
+
+```properties
+firebase.apiKey=your_firebase_api_key
+firebase.projectId=your_firebase_project_id
+firebase.appId=1:000000000000:android:your_android_app_id
+firebase.cloudModel=gemini-3.5-flash-lite
+```
+
+Debug builds use the App Check debug provider. The first cloud call prints a debug token in Logcat (tag `DebugAppCheckProvider`). Register that token in the Firebase console under App Check. Release builds use Play Integrity. Without Firebase settings, the app still runs the full offline flow: bundled checklists, local OCR, Gemini Nano, review, and export.
+
+**Workflow on the phone.** Choose a request, then take a photo, pick an image, or load one of the four synthetic fixtures. ML Kit reads the receipt text locally as soon as the image opens. **Read with Gemini Nano** runs Firebase AI Logic in `ONLY_ON_DEVICE` mode and fails unless the SDK reports `ON_DEVICE`. Each suggested value is then checked against the local OCR text. A value missing from the receipt text, or found only on another field's row (for example, the subtotal), is left unselected and marked for review. **Fill from local OCR** works without a language model. The export is the same HTML document the Chrome workspace produces, shared through the Android share sheet.
+
+**Proof tab.** Lists every OCR, on-device, and cloud step with the mode requested, the inference source the SDK reported, the network state at the time, and the full payload. It also counts receipt values that appear in any cloud payload. **Run evaluation** sends the shared fixtures through local OCR and Gemini Nano, scores them with the Chrome benchmark rules, and copies the results as CSV.
+
+**Verified so far.** All 17 JVM unit tests pass, covering parity with the Chrome workspace rules. On an Android 16 emulator, without Gemini Nano:
+
+- The warranty export from the fieldwork sample is byte-for-byte identical to the Chrome workspace's `exportHtml` output.
+- ML Kit OCR with the hand-labeled request fields produced 8 of 8 exact exports across the four shared fixtures, including the rotated and faded receipts.
+- The Nano path reported the model as unavailable without crashing.
+- Airplane mode, the share sheet, local history, and the cloud prompt preview worked.
+
+On-device Nano extraction and the live cloud call still need a supported phone. See [android/TESTING.md](android/TESTING.md).
+
 Person A can use the [shared receipt manifest](fixtures/receipts/manifest.json) and PNGs for Android evaluation. `fieldwork.png` contains the same sample values as the Chrome workspace. Its two requests provide the expected reimbursement and warranty exports. The other receipts include different layouts, similar identifiers, and requests that depart from a standard template.
