@@ -7,6 +7,8 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
+import java.time.Instant
 
 /** Mirrors web/src/workspace.test.ts and web/src/ocr-baseline.test.ts, plus Android OCR checks. */
 class WorkspaceTest {
@@ -183,6 +185,52 @@ class WorkspaceTest {
         val rows = listOf("Order number: FW-82419", "Payment reference: AUTH-717930").map { OcrLine(it, null) }
         assertEquals(FieldStatus.CONFLICT, verifyValue(Field.ORDER_NUMBER, "AUTH-717930", rows).status)
         assertEquals(FieldStatus.VERIFIED, verifyValue(Field.ORDER_NUMBER, "FW-82419", rows).status)
+    }
+
+    @Test
+    fun `partial amounts and identifiers are not verified`() {
+        val rows = listOf("Final total: $86.40", "Order number: FW-82419", "$99.99").map { OcrLine(it, null) }
+        assertEquals(FieldStatus.NOT_FOUND, verifyValue(Field.TOTAL, "$8.64", rows).status)
+        assertEquals(FieldStatus.NOT_FOUND, verifyValue(Field.ORDER_NUMBER, "FW-8241", rows).status)
+        assertEquals(FieldStatus.NOT_FOUND, verifyValue(Field.TOTAL, "$99.99", rows).status)
+        assertEquals(FieldStatus.VERIFIED, verifyValue(Field.TOTAL, "$86.40", rows).status)
+    }
+
+    @Test
+    fun `a second share cannot overwrite the first summary`() {
+        val directory = Files.createTempDirectory("need-to-know-exports").toFile()
+        try {
+            val reimbursement = writeSummaryFile(directory, "Reimbursement · $86.40")
+            val warranty = writeSummaryFile(directory, "Warranty · FW-82419")
+            assertFalse(reimbursement == warranty)
+            assertEquals("Reimbursement · $86.40", reimbursement.readText())
+            assertEquals("Warranty · FW-82419", warranty.readText())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `the proof report counts failed cloud attempts without copying receipt values`() {
+        val privateReference = "PRIVATE-4412"
+        val matches = checkReceiptMatches("Reviewed request mentioning $privateReference", listOf(privateReference, "Not requested", "PRIVATE4412"))
+        assertEquals(ReceiptMatches(checked = 2, matched = 1), matches)
+        val cloudAttempt = BoundaryEvent(
+            at = Instant.EPOCH,
+            channel = "Cloud · Firebase AI Logic",
+            requestedMode = "ONLY_IN_CLOUD",
+            reportedSource = "Unconfirmed",
+            network = "Online",
+            details = "Approved request text (40 characters). Receipt image bytes: 0.",
+            durationMs = 12,
+            cloudOutcome = CloudOutcome.FAILED,
+            receiptMatches = matches,
+        )
+        val report = buildProofReport("Online", listOf(cloudAttempt))
+        assertTrue(report.contains("Cloud attempts: 1 · confirmed responses: 0"))
+        assertTrue(report.contains("Cloud attempt failed"))
+        assertTrue(report.contains("Receipt values checked in cloud requests: 2 · matches: 1"))
+        assertFalse(report.contains(privateReference))
     }
 
     @Test

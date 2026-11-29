@@ -65,8 +65,14 @@ fun parseReceiptText(rows: List<OcrLine>): Map<Field, OcrHit> {
     return values
 }
 
-/** Which field a printed label on this row names, if any. */
-fun labelOf(text: String): Field? = labelMatchers.firstOrNull { (_, pattern) -> pattern.containsMatchIn(text) }?.first
+private fun labelledValue(text: String): Pair<Field, String>? {
+    for ((field, pattern) in labelMatchers) {
+        val match = pattern.find(text) ?: continue
+        val value = text.substring(match.range.last + 1).trimStart().removePrefix(":").trim()
+        return field to value
+    }
+    return null
+}
 
 fun normalizeForMatch(value: String): String = value.lowercase().filter(Char::isLetterOrDigit)
 
@@ -77,7 +83,7 @@ enum class FieldStatus {
     OCR_ONLY,
     /** The value appears only on a row labelled as a different field, e.g. the subtotal. */
     CONFLICT,
-    /** The value could not be found in the local OCR text. */
+    /** No complete value on a matching labelled row could be verified. */
     NOT_FOUND,
     /** Typed or edited by the person. */
     MANUAL,
@@ -90,14 +96,24 @@ data class Verification(val status: FieldStatus, val rowIndex: Int?, val conflic
  * line. Values that cannot be located, or that sit on another field's row, go to review.
  */
 fun verifyValue(field: Field, value: String, rows: List<OcrLine>): Verification {
-    val target = normalizeForMatch(value)
+    val target = normalizedValue(value)
     if (target.isEmpty()) return Verification(FieldStatus.NOT_FOUND, null, null)
-    val candidates = rows.indices.filter { normalizeForMatch(rows[it].text).contains(target) }
-    if (candidates.isEmpty()) return Verification(FieldStatus.NOT_FOUND, null, null)
-    val compatible = candidates.firstOrNull { labelOf(rows[it].text).let { label -> label == null || label == field } }
-    if (compatible != null) return Verification(FieldStatus.VERIFIED, compatible, null)
-    val first = candidates.first()
-    return Verification(FieldStatus.CONFLICT, first, labelOf(rows[first].text))
+    var conflict: Verification? = null
+    var unlabelledIndex: Int? = null
+    rows.forEachIndexed { index, row ->
+        val labelled = labelledValue(row.text)
+        if (normalizedValue(labelled?.second ?: row.text) != target) return@forEachIndexed
+        val label = labelled?.first
+        if (label == field || (label == null && field == Field.MERCHANT && index == 0)) {
+            return Verification(FieldStatus.VERIFIED, index, null)
+        }
+        if (label == null) {
+            if (unlabelledIndex == null) unlabelledIndex = index
+        } else if (conflict == null) {
+            conflict = Verification(FieldStatus.CONFLICT, index, label)
+        }
+    }
+    return conflict ?: Verification(FieldStatus.NOT_FOUND, unlabelledIndex, null)
 }
 
 fun normalizedValue(value: String): String = value.trim().replace(Regex("\\s+"), " ").lowercase()

@@ -1,11 +1,13 @@
 package app.needtoknow.ui
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.PersistableBundle
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -80,7 +82,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.needtoknow.core.BoundaryEvent
 import app.needtoknow.core.Box as PixelBox
+import app.needtoknow.core.CloudOutcome
 import app.needtoknow.core.Field
 import app.needtoknow.core.FieldStatus
 import java.time.ZoneId
@@ -386,7 +390,7 @@ private fun ReviewSection(state: UiState, viewModel: AppViewModel) {
 
 private fun reviewPrompt(state: FieldState): String? = when (state.status) {
     FieldStatus.CONFLICT -> "This value appears on the ${state.conflictWith?.label ?: "another field’s"} line. Check it before including it."
-    FieldStatus.NOT_FOUND -> "This value was not found in the receipt text read on device. Check it before including it."
+    FieldStatus.NOT_FOUND -> "The receipt text did not confirm this complete value for this field. Check it before including it."
     else -> null
 }
 
@@ -396,7 +400,7 @@ private fun StatusChip(state: FieldState) {
         FieldStatus.VERIFIED -> "Matches receipt text" to Teal
         FieldStatus.OCR_ONLY -> "From local OCR" to Teal
         FieldStatus.CONFLICT -> "Check: similar value" to Amber
-        FieldStatus.NOT_FOUND -> "Check: not in text" to Danger
+        FieldStatus.NOT_FOUND -> "Check: unverified" to Danger
         FieldStatus.MANUAL -> "Entered by you" to Muted
     }
     Text(
@@ -444,7 +448,7 @@ private fun ExportSection(state: UiState, viewModel: AppViewModel) {
             ) { Text("Share summary") }
             OutlinedButton(
                 onClick = {
-                    viewModel.prepareExport()?.let { (_, text) -> copy(context, "Need-to-Know summary", text) }
+                    viewModel.prepareCopy()?.let { text -> copy(context, "Need-to-Know summary", text, sensitive = true) }
                 },
                 enabled = state.busy == null && rows.isNotEmpty(),
             ) { Text("Copy text") }
@@ -459,17 +463,19 @@ private fun ExportSection(state: UiState, viewModel: AppViewModel) {
 private fun ProofTab(state: UiState, viewModel: AppViewModel) {
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
-            SectionCard("Data boundary", "What left this phone", "Every AI and OCR step in this session, with the mode requested and the inference source the SDK reported.") {
+            SectionCard("Data boundary", "Inference activity", "Shows cloud attempts and completed on-device steps. The report contains counts and inference details.") {
                 Metric("Network now", state.network.label)
-                Metric("Cloud calls (request text only)", state.cloudEvents.size.toString())
-                Metric("On-device steps", (state.events.size - state.cloudEvents.size).toString())
-                val leaked = state.leakedValues
+                val cloud = state.cloudEvents
+                Metric("Cloud attempts", cloud.size.toString())
+                Metric("Confirmed cloud responses", cloud.count { it.cloudOutcome == CloudOutcome.SUCCEEDED }.toString())
+                Metric("On-device steps", (state.events.size - cloud.size).toString())
+                val checked = cloud.sumOf { it.receiptMatches.checked }
+                val matched = cloud.sumOf { it.receiptMatches.matched }
                 Metric(
-                    "Receipt text found in cloud payloads",
-                    if (state.receiptMarkers.isEmpty()) "No receipt yet" else "${leaked.size} of ${state.receiptMarkers.size} checked",
-                    if (leaked.isEmpty()) Teal else Danger,
+                    "Receipt values matched in cloud requests",
+                    if (checked == 0) "No values checked" else "$matched of $checked checked",
+                    if (matched == 0) Teal else Danger,
                 )
-                if (leaked.isNotEmpty()) Hint("Found: ${leaked.joinToString()}")
                 Metric("Gemini Nano", state.modelStatus)
                 val context = LocalContext.current
                 OutlinedButton(onClick = { copy(context, "Need-to-Know proof log", state.proofReport()) }, enabled = state.events.isNotEmpty()) {
@@ -477,7 +483,7 @@ private fun ProofTab(state: UiState, viewModel: AppViewModel) {
                 }
             }
         }
-        items(state.events) { event -> EventCard(event) }
+        items(state.events, key = { it.id }) { event -> EventCard(event) }
         item { EvaluationCard(state, viewModel) }
     }
 }
@@ -494,17 +500,18 @@ private fun Metric(label: String, value: String, color: Color = Ink) {
 private fun EventCard(event: BoundaryEvent) {
     var open by remember { mutableStateOf(false) }
     val time = DateTimeFormatter.ofLocalizedTime(FormatStyle.MEDIUM).withZone(ZoneId.systemDefault()).format(event.at)
+    val cloud = event.cloudOutcome != null
     Card(
-        colors = CardDefaults.cardColors(containerColor = if (event.leftDevice) Color(0xFFFFF7E6) else Color(0xFFEAF4F1)),
+        colors = CardDefaults.cardColors(containerColor = if (cloud) Color(0xFFFFF7E6) else Color(0xFFEAF4F1)),
         modifier = Modifier.fillMaxWidth().clickable { open = !open },
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(if (event.leftDevice) "Sent to cloud" else "Stayed on device", color = if (event.leftDevice) Amber else Teal, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+            Text(event.statusLabel, color = if (cloud) Amber else Teal, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
             Text(event.channel, fontWeight = FontWeight.SemiBold)
             Text("$time · requested ${event.requestedMode} · SDK reported ${event.reportedSource} · ${event.durationMs} ms", style = MaterialTheme.typography.bodySmall, color = Muted)
             Text("Network: ${event.network}", style = MaterialTheme.typography.bodySmall, color = Muted)
-            Text(if (open) "Hide payload" else "Show payload", color = Teal, style = MaterialTheme.typography.labelMedium)
-            if (open) MonoBlock(event.payload)
+            Text(if (open) "Hide details" else "Show details", color = Teal, style = MaterialTheme.typography.labelMedium)
+            if (open) MonoBlock(event.details)
         }
     }
 }
@@ -627,6 +634,12 @@ private fun share(context: Context, uri: Uri, text: String, title: String) {
     context.startActivity(Intent.createChooser(intent, "Share summary"))
 }
 
-private fun copy(context: Context, label: String, text: String) {
-    context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(label, text))
+private fun copy(context: Context, label: String, text: String, sensitive: Boolean = false) {
+    val clip = ClipData.newPlainText(label, text)
+    if (sensitive) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
 }

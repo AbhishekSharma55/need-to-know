@@ -93,7 +93,7 @@ class OnDeviceReader(private val context: Context) {
         model.onDeviceExtension?.warmUp()
     }
 
-    data class Result(val suggestions: Map<Field, Suggestion>, val source: InferenceSource, val prompt: String, val raw: String)
+    data class Result(val suggestions: Map<Field, Suggestion>, val source: InferenceSource)
 
     suspend fun read(image: Bitmap, checklist: Checklist): Result {
         val prompt = receiptPrompt(checklist)
@@ -103,8 +103,7 @@ class OnDeviceReader(private val context: Context) {
         }
         val response = withBusyRetry { model.generateContent(input) }
         check(response.inferenceSource == InferenceSource.ON_DEVICE) { "The SDK did not confirm local inference." }
-        val raw = response.text.orEmpty()
-        return Result(parseSuggestions(raw, checklist), response.inferenceSource, prompt, raw)
+        return Result(parseSuggestions(response.text.orEmpty(), checklist), response.inferenceSource)
     }
 
     private fun scaledForModel(image: Bitmap): Bitmap {
@@ -137,7 +136,7 @@ class CloudChecklist(private val context: Context) {
         ),
     )
 
-    data class Result(val checklist: Checklist, val source: InferenceSource, val prompt: String)
+    data class Result(val checklist: Checklist, val source: InferenceSource)
 
     suspend fun analyze(request: ChecklistContext): Result {
         val model = Firebase.ai(FirebaseSetup.checklistApp(context), GenerativeBackend.googleAI()).generativeModel(
@@ -152,7 +151,7 @@ class CloudChecklist(private val context: Context) {
         val prompt = cloudPrompt(request)
         val response = model.generateContent(prompt)
         check(response.inferenceSource == InferenceSource.IN_CLOUD) { "The SDK did not confirm cloud inference." }
-        return Result(parseChecklist(response.text.orEmpty(), request), response.inferenceSource, prompt)
+        return Result(parseChecklist(response.text.orEmpty(), request), response.inferenceSource)
     }
 }
 

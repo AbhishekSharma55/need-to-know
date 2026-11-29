@@ -17,9 +17,11 @@ import app.needtoknow.ai.AppCheckSetup
 import app.needtoknow.ai.CloudChecklist
 import app.needtoknow.ai.FirebaseSetup
 import app.needtoknow.ai.OnDeviceReader
+import app.needtoknow.core.BoundaryEvent
 import app.needtoknow.core.Checklist
 import app.needtoknow.core.ChecklistContext
 import app.needtoknow.core.ChecklistItem
+import app.needtoknow.core.CloudOutcome
 import app.needtoknow.core.DemoData
 import app.needtoknow.core.ExportRow
 import app.needtoknow.core.ExportScore
@@ -28,16 +30,18 @@ import app.needtoknow.core.FieldStatus
 import app.needtoknow.core.FixtureReceipt
 import app.needtoknow.core.OcrLine
 import app.needtoknow.core.SavedChecklist
+import app.needtoknow.core.buildProofReport
+import app.needtoknow.core.checkReceiptMatches
 import app.needtoknow.core.cloudPrompt
 import app.needtoknow.core.createContext
 import app.needtoknow.core.exportHtml
 import app.needtoknow.core.exportRows
 import app.needtoknow.core.exportText
-import app.needtoknow.core.normalizeForMatch
 import app.needtoknow.core.parseManifest
 import app.needtoknow.core.parseReceiptText
 import app.needtoknow.core.scoreExport
 import app.needtoknow.core.verifyValue
+import app.needtoknow.core.writeSummaryFile
 import app.needtoknow.data.HistoryEntry
 import app.needtoknow.data.Images
 import app.needtoknow.data.LocalOcr
@@ -56,6 +60,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 
@@ -65,18 +70,6 @@ data class FieldState(
     val rowIndex: Int? = null,
     val conflictWith: Field? = null,
     val aiSource: String? = null,
-)
-
-/** One AI or OCR step, recorded so the Proof tab can show exactly what left the device. */
-data class BoundaryEvent(
-    val at: Instant,
-    val channel: String,
-    val requestedMode: String,
-    val reportedSource: String,
-    val leftDevice: Boolean,
-    val network: String,
-    val payload: String,
-    val durationMs: Long,
 )
 
 data class EvalRow(
@@ -122,34 +115,9 @@ data class UiState(
     val values: Map<Field, String> get() = fields.mapValues { it.value.value }
     val exportRows: List<ExportRow> get() = exportRows(checklist, values, selected)
     val cloudConfigured: Boolean get() = FirebaseSetup.configured
-    val cloudEvents: List<BoundaryEvent> get() = events.filter { it.leftDevice }
+    val cloudEvents: List<BoundaryEvent> get() = events.filter { it.cloudOutcome != null }
 
-    /** Reviewed values plus every OCR row of the receipt: the markers that must never leave the device. */
-    val receiptMarkers: List<String>
-        get() = (fields.values.map { it.value } + rows.map { it.text })
-            .filter { normalizeForMatch(it).length >= 4 }
-            .distinct()
-
-    /** Receipt markers found inside any payload that left the device. */
-    val leakedValues: List<String>
-        get() {
-            val payloads = cloudEvents.map { normalizeForMatch(it.payload) }
-            return receiptMarkers.filter { marker -> payloads.any { it.contains(normalizeForMatch(marker)) } }
-        }
-
-    /** Plain-text proof log for the submission write-up. */
-    fun proofReport(): String = buildString {
-        appendLine("Need-to-Know Android · data boundary log")
-        appendLine("Network now: ${network.label}")
-        appendLine("Cloud calls: ${cloudEvents.size} · on-device steps: ${events.size - cloudEvents.size}")
-        appendLine("Receipt markers checked: ${receiptMarkers.size} · found in cloud payloads: ${leakedValues.size}")
-        events.reversed().forEach { event ->
-            appendLine()
-            appendLine("${event.at} · ${if (event.leftDevice) "SENT TO CLOUD" else "stayed on device"} · ${event.channel}")
-            appendLine("requested ${event.requestedMode} · SDK reported ${event.reportedSource} · ${event.durationMs} ms · network ${event.network}")
-            appendLine(event.payload)
-        }
-    }
+    fun proofReport(): String = buildProofReport(network.label, events)
 }
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -220,17 +188,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendCloudRequest() {
         val request = _state.value.pendingContext ?: return
-        launchBusy("Interpreting checklist in the cloud", onError = { error -> _state.update { it.copy(requestMessage = "Cloud interpretation failed: ${error.message}. Check Firebase and App Check setup, or choose fields manually.") } }) {
-            val started = SystemClock.elapsedRealtime()
-            val result = cloud.analyze(request)
-            record(
-                channel = "Cloud · Firebase AI Logic",
-                requestedMode = "ONLY_IN_CLOUD · ${AppCheckSetup.PROVIDER}",
-                reportedSource = result.source.toString(),
-                leftDevice = true,
-                payload = result.prompt,
-                started = started,
-            )
+        launchBusy("Interpreting checklist in the cloud", onError = {
+            _state.update { it.copy(requestMessage = "Cloud interpretation failed. Check Firebase and App Check setup, or choose fields manually.") }
+        }) {
+            val result = analyzeWithProof(request)
             val saved = SavedChecklist(
                 id = UUID.randomUUID().toString(),
                 checklist = result.checklist,
@@ -241,6 +202,46 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             store.saveChecklists(store.checklists() + saved)
             _state.update { it.copy(checklists = it.checklists + saved, pendingContext = null, draft = "", requestMessage = "Checklist cached for offline use.") }
             selectChecklist(saved.id)
+        }
+    }
+
+    private suspend fun analyzeWithProof(request: ChecklistContext): CloudChecklist.Result {
+        val snapshot = _state.value
+        val started = SystemClock.elapsedRealtime()
+        val network = readNetworkState(context)
+        val receiptValues = snapshot.values.values + snapshot.rows.map { it.text }
+        val event = BoundaryEvent(
+            at = Instant.now(),
+            channel = "Cloud · Firebase AI Logic",
+            requestedMode = "ONLY_IN_CLOUD · ${AppCheckSetup.PROVIDER}",
+            reportedSource = "Unconfirmed",
+            network = network.label,
+            details = "Approved request text (${request.content.length} characters). Receipt image bytes: 0.",
+            durationMs = 0,
+            cloudOutcome = CloudOutcome.PENDING,
+            receiptMatches = checkReceiptMatches(cloudPrompt(request), receiptValues),
+        )
+        _state.update { it.copy(events = listOf(event) + it.events, network = network) }
+
+        var outcome = CloudOutcome.FAILED
+        var source = event.reportedSource
+        return try {
+            cloud.analyze(request).also {
+                outcome = CloudOutcome.SUCCEEDED
+                source = it.source.toString()
+            }
+        } catch (cancelled: CancellationException) {
+            outcome = CloudOutcome.CANCELLED
+            throw cancelled
+        } finally {
+            val completed = event.copy(
+                cloudOutcome = outcome,
+                reportedSource = source,
+                durationMs = SystemClock.elapsedRealtime() - started,
+            )
+            _state.update { state ->
+                state.copy(events = state.events.map { if (it.id == event.id) completed else it })
+            }
         }
     }
 
@@ -287,12 +288,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val image = decode()
             val started = SystemClock.elapsedRealtime()
             val rows = ocr.rows(image)
-            record(
+            recordLocalStep(
                 channel = "On device · ML Kit text recognition",
                 requestedMode = "Bundled offline model",
                 reportedSource = "On device",
-                leftDevice = false,
-                payload = "Receipt image ${image.width}×${image.height} px → ${rows.size} text rows kept in memory.",
+                details = "Receipt image ${image.width}×${image.height} px. ${rows.size} text rows kept in memory.",
                 started = started,
             )
             _state.update {
@@ -357,15 +357,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun readWithNano() {
         val image = _state.value.receipt ?: return
         val checklist = _state.value.checklist
-        launchBusy("Reading on device with Gemini Nano", onError = { error -> _state.update { it.copy(receiptMessage = "On-device reading didn’t complete (${error.message}). Use local OCR or enter values manually.") } }) {
+        launchBusy("Reading on device with Gemini Nano", onError = {
+            _state.update { it.copy(receiptMessage = "On-device reading didn’t complete. Try again, use local OCR, or enter values manually.") }
+        }) {
             val started = SystemClock.elapsedRealtime()
             val result = reader.read(image, checklist)
-            record(
+            recordLocalStep(
                 channel = "On device · Gemini Nano (Firebase AI Logic)",
                 requestedMode = "ONLY_ON_DEVICE",
                 reportedSource = result.source.toString(),
-                leftDevice = false,
-                payload = "${result.prompt}\n[receipt image ${image.width}×${image.height} px, processed on this device]\n\nModel output:\n${result.raw}",
+                details = "Receipt image ${image.width}×${image.height} px. ${checklist.items.size} requested fields and ${result.suggestions.size} suggestions.",
                 started = started,
             )
             _state.update { state ->
@@ -429,8 +430,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val state = _state.value
         val rows = state.exportRows
         if (rows.isEmpty()) return null
-        val file = File(context.cacheDir, "exports").apply { mkdirs() }.resolve("need-to-know-summary.html")
-        file.writeText(exportHtml(state.checklist.title, rows))
+        val file = try {
+            writeSummaryFile(File(context.cacheDir, "exports"), exportHtml(state.checklist.title, rows))
+        } catch (_: IOException) {
+            _state.update { it.copy(exportMessage = "The summary could not be saved. Try copying the text instead.") }
+            return null
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+        recordPreparedSummary(state, rows)
+        return uri to exportText(state.checklist.title, rows)
+    }
+
+    fun prepareCopy(): String? {
+        val state = _state.value
+        val rows = state.exportRows
+        if (rows.isEmpty()) return null
+        recordPreparedSummary(state, rows)
+        return exportText(state.checklist.title, rows)
+    }
+
+    private fun recordPreparedSummary(state: UiState, rows: List<ExportRow>) {
         if (state.remember) {
             val entry = HistoryEntry(
                 id = UUID.randomUUID().toString(),
@@ -445,7 +464,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _state.update { it.copy(exportMessage = "Summary prepared. Choose where to send it.") }
         }
-        return FileProvider.getUriForFile(context, "${context.packageName}.files", file) to exportText(state.checklist.title, rows)
     }
 
     fun markSent(id: String) {
@@ -512,11 +530,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             state.value.isNotBlank() && state.status in setOf(FieldStatus.VERIFIED, FieldStatus.OCR_ONLY, FieldStatus.MANUAL)
         }.toSet()
 
-    private fun record(channel: String, requestedMode: String, reportedSource: String, leftDevice: Boolean, payload: String, started: Long) {
+    private fun recordLocalStep(channel: String, requestedMode: String, reportedSource: String, details: String, started: Long) {
         val network = readNetworkState(context)
         val event = BoundaryEvent(
-            Instant.now(), channel, requestedMode, reportedSource, leftDevice, network.label, payload,
-            SystemClock.elapsedRealtime() - started,
+            at = Instant.now(),
+            channel = channel,
+            requestedMode = requestedMode,
+            reportedSource = reportedSource,
+            network = network.label,
+            details = details,
+            durationMs = SystemClock.elapsedRealtime() - started,
         )
         _state.update { it.copy(events = listOf(event) + it.events, network = network) }
     }
@@ -529,7 +552,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                Log.w("NeedToKnow", "$label failed", error)
+                Log.w("NeedToKnow", "$label failed (${error.javaClass.simpleName})")
                 onError(error)
             } finally {
                 _state.update { it.copy(busy = null) }
