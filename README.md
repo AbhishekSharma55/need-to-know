@@ -64,6 +64,8 @@ These are synthetic development cases used to refine cloud checklist handling. T
 
 ## Run the Android app
 
+**Android test build:** [download NeedToKnow.apk](https://github.com/AbhishekSharma55/need-to-know/releases/latest/download/NeedToKnow.apk) from the [latest release](https://github.com/AbhishekSharma55/need-to-know/releases/latest). Allow installs from unknown sources when prompted. The test build runs the offline flow: bundled checklists, local OCR, Gemini Nano on supported phones, review, and export.
+
 The app is in [android/](android/). Open that folder in Android Studio, or build it from the command line with JDK 17 or later and the Android SDK (compile SDK 36). Minimum Android version: 9 (API 28). Gemini Nano needs a [device that supports the ML Kit Prompt API](https://developers.google.com/ml-kit/genai#prompt-device).
 
 ```sh
@@ -97,3 +99,7 @@ Debug builds use the App Check debug provider. The first cloud call prints a deb
 On-device Nano extraction and the live cloud call still need a supported phone. See [android/TESTING.md](android/TESTING.md).
 
 Person A can use the [shared receipt manifest](fixtures/receipts/manifest.json) and PNGs for Android evaluation. `fieldwork.png` contains the same sample values as the Chrome workspace. Its two requests provide the expected reimbursement and warranty exports. The other receipts include different layouts, similar identifiers, and requests that depart from a standard template.
+
+## License
+
+[MIT](LICENSE)
