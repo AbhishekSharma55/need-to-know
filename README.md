@@ -18,6 +18,8 @@ People can satisfy a recipient’s request while disclosing fewer extra fields t
 
 ## Run the Chrome workspace
 
+**Live demo:** [muskanverma24.github.io/need-to-know](https://muskanverma24.github.io/need-to-know/). It runs the synthetic sample, both checklists, review, and export in desktop Chrome. Gemini Nano and cloud calls need the Firebase settings described below.
+
 Use Node.js 24 and desktop Chrome. From the repository root:
 
 ```sh
