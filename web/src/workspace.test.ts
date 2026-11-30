@@ -97,3 +97,10 @@ test('the comparator counts excess and missing fields separately', () => {
     missing: ['product', 'orderNumber'],
   });
 });
+
+test('accepts the bare string values Gemini Nano sometimes returns', () => {
+  const raw = '```json\n{"merchant": "Fieldwork Supply", "purchaseDate": "Nov 22, 2026", "total": "$86.40", "address": "462 Example Avenue"}\n```';
+  const result = parseSuggestions(raw, demoChecklists.reimbursement);
+  assert.deepEqual(Object.keys(result), ['merchant', 'purchaseDate', 'total']);
+  assert.equal(result.total?.value, '$86.40');
+});

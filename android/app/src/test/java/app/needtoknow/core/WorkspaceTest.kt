@@ -242,4 +242,12 @@ class WorkspaceTest {
         assertEquals(8, receipts.sumOf { it.requests.size })
         assertEquals(DemoData.receipt, receipts.first { it.id == "fieldwork" }.reference)
     }
+
+    @Test
+    fun `accepts the bare string values Gemini Nano sometimes returns`() {
+        val raw = "```json\n{\"merchant\": \"Fieldwork Supply\", \"purchaseDate\": \"Nov 22, 2026\", \"total\": \"\$86.40\", \"address\": \"462 Example Avenue\"}\n```"
+        val result = parseSuggestions(raw, DemoData.reimbursement)
+        assertEquals(listOf(Field.MERCHANT, Field.PURCHASE_DATE, Field.TOTAL), result.keys.toList())
+        assertEquals("\$86.40", result[Field.TOTAL]?.value)
+    }
 }
